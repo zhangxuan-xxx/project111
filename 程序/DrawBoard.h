@@ -6,6 +6,7 @@
 #include <wx/dcbuffer.h>
 #include <wx/textctrl.h>
 #include <wx/gdicmn.h>
+#include <cstddef>
 #include <vector>
 #include <optional>
 #include <algorithm>
@@ -100,6 +101,53 @@ public:
         return m_texts;
     }
 
+    // ========================================================
+    // 撤销 / 重做（整幅场景快照，存值不存指针）
+    // ========================================================
+    struct GateSnapshot
+    {
+        GateType type = AND;
+        int id = -1;
+        wxPoint center;
+        wxString label;
+        double scale = 1.0;
+        bool logicValue = false;
+        bool isCustom = false;
+        CustomGateDefinition customDefinition;
+    };
+
+    struct SceneSnapshot
+    {
+        std::vector<GateSnapshot> gates;
+        std::vector<Wire> wires;
+        std::vector<BoardText> texts;
+        int nextGateId = 1;
+    };
+
+    bool CanUndo() const
+    {
+        return !m_undoStack.empty();
+    }
+
+    bool CanRedo() const
+    {
+        return !m_redoStack.empty();
+    }
+
+    // 撤销 / 重做一步；没有可撤销内容时返回 false
+    bool Undo();
+    bool Redo();
+
+    // 清空历史（新建 / 打开文件时调用）
+    void ClearHistory();
+
+    // 在外部直接修改画布数据前调用（例如属性对话框改标号）
+    void RecordUndoState();
+
+    // 放置元件（统一入口：同时记录撤销点）；返回的指针归画布所有
+    Gate* AddGate(GateType type, const wxPoint& center,
+                  const CustomGateDefinition* definition = nullptr);
+
     void DeleteSelectedComponent()//增加公开删除接口
     {
         if (m_selectedText >= 0)
@@ -185,6 +233,21 @@ private:
     bool m_gridVisible = true;
     bool m_snapToGrid = true;
     int m_gridSize = 20;
+
+    // -------- 撤销历史 --------
+    std::vector<SceneSnapshot> m_undoStack;
+    std::vector<SceneSnapshot> m_redoStack;
+
+    // 拖动开始前的场景：只有真的移动了才入栈
+    SceneSnapshot m_dragBefore;
+    bool m_dragSnapshotValid = false;
+
+    static constexpr std::size_t kMaxHistory = 50;
+
+    SceneSnapshot CaptureScene() const;
+    void RestoreScene(const SceneSnapshot& snapshot);
+    void PushUndoState();
+    void PushUndoSnapshot(const SceneSnapshot& snapshot);
 
     // 把坐标吸附到最近的网格交点
     wxPoint SnapPoint(const wxPoint& pos) const;

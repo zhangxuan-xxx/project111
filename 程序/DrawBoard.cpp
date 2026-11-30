@@ -13,6 +13,48 @@
 wxDEFINE_EVENT(EVT_DRAWBOARD_TOOL_CHANGED, wxCommandEvent);
 wxDEFINE_EVENT(EVT_DRAWBOARD_MODIFIED, wxCommandEvent);
 
+namespace
+{
+    // 按类型创建元件（撤销恢复与放置共用）
+    Gate* CreateGateOfType(GateType type, const wxPoint& center,
+                           const CustomGateDefinition* definition)
+    {
+        switch (type)
+        {
+        case AND:              return new ANDGate(center);
+        case OR:               return new ORGate(center);
+        case NOT:              return new NOTGate(center);
+        case NAND_GATE:        return new NANDGate(center);
+        case XOR_GATE:         return new XORGate(center);
+        case NOR_GATE:         return new NORGate(center);
+        case XNOR_GATE:        return new XNORGate(center);
+        case INPUT_SWITCH:     return new InputSwitch(center);
+        case OUTPUT_INDICATOR: return new OutputIndicator(center);
+
+        case CUSTOM_GATE:
+        {
+            CustomGateDefinition safe;
+
+            if (definition != nullptr)
+            {
+                safe = *definition;
+            }
+            else
+            {
+                safe.name = wxT("自定义元件");
+                safe.inputCount = 2;
+                safe.truthTable = 0;
+            }
+
+            return new CustomGate(center, safe);
+        }
+
+        default:
+            return new ANDGate(center);
+        }
+    }
+}
+
 // =====================================================
 // 构造函数
 // =====================================================
@@ -29,6 +71,15 @@ DrawBoard::DrawBoard(wxFrame* parent)
     Bind(wxEVT_MOUSE_CAPTURE_LOST,
         [this](wxMouseCaptureLostEvent& event)
         {
+            // 拖动途中丢失捕获：如果位置已经变了，仍然补一条撤销记录
+            if (m_draggingGate && m_dragSnapshotValid &&
+                m_selectedGate != nullptr &&
+                m_selectedGate->center != m_dragStartCenter)
+            {
+                PushUndoSnapshot(m_dragBefore);
+            }
+
+            m_dragSnapshotValid = false;
             m_draggingGate = false;
         });
 
@@ -441,6 +492,8 @@ void DrawBoard::ClearAll()
 
     SetCurrentTool(TOOL_SELECT);
 
+    ClearHistory();
+
     Refresh(false);
 }
 
@@ -495,6 +548,9 @@ void DrawBoard::SetScene(std::vector<Gate*> gates,
     wxString simulationError;
     RecalculateCircuit(simulationError);
 
+    // 新打开的图纸没有“上一步”，历史必须清空
+    ClearHistory();
+
     Refresh(false);
 }
 
@@ -506,6 +562,192 @@ void DrawBoard::MarkModified()
     wxCommandEvent event(EVT_DRAWBOARD_MODIFIED);
     event.SetEventObject(this);
     wxPostEvent(GetParent(), event);
+}
+
+// =====================================================
+// 撤销 / 重做：整幅场景快照
+// =====================================================
+DrawBoard::SceneSnapshot DrawBoard::CaptureScene() const
+{
+    SceneSnapshot snapshot;
+    snapshot.nextGateId = m_nextGateId;
+    snapshot.wires = m_wires;
+    snapshot.texts = m_texts;
+    snapshot.gates.reserve(Gates.size());
+
+    for (const Gate* gate : Gates)
+    {
+        if (gate == nullptr)
+        {
+            continue;
+        }
+
+        GateSnapshot state;
+        state.type = gate->type;
+        state.id = gate->id;
+        state.center = gate->center;
+        state.label = gate->label;
+        state.scale = gate->scale;
+        state.logicValue = gate->logicValue;
+
+        if (const CustomGate* custom =
+                dynamic_cast<const CustomGate*>(gate))
+        {
+            state.isCustom = true;
+            state.customDefinition = custom->GetDefinition();
+        }
+
+        snapshot.gates.push_back(std::move(state));
+    }
+
+    return snapshot;
+}
+
+void DrawBoard::RestoreScene(const SceneSnapshot& snapshot)
+{
+    for (Gate* gate : Gates)
+    {
+        delete gate;
+    }
+
+    Gates.clear();
+    Gates.reserve(snapshot.gates.size());
+
+    for (const GateSnapshot& state : snapshot.gates)
+    {
+        Gate* gate = CreateGateOfType(
+            state.type,
+            state.center,
+            state.isCustom ? &state.customDefinition : nullptr);
+
+        gate->id = state.id;
+        gate->label = state.label;
+        gate->scale = state.scale;
+        gate->logicValue = state.logicValue;
+
+        Gates.push_back(gate);
+    }
+
+    m_wires = snapshot.wires;
+    m_texts = snapshot.texts;
+    m_nextGateId = snapshot.nextGateId > 0 ? snapshot.nextGateId : 1;
+
+    // 清掉所有交互状态，避免撤销后还停留在拖动 / 连线中
+    m_selectedGate = nullptr;
+    m_selectedText = -1;
+    m_selectedWire = -1;
+    m_draggingGate = false;
+    m_wiring = false;
+    m_wireDragging = false;
+    m_wireStartComponentId = -1;
+    m_dragSnapshotValid = false;
+
+    if (HasCapture())
+    {
+        ReleaseMouse();
+    }
+
+    SetCurrentTool(TOOL_SELECT);
+
+    UpdateWirePositions();
+
+    wxString simulationError;
+    RecalculateCircuit(simulationError);
+
+    Refresh(false);
+}
+
+void DrawBoard::PushUndoSnapshot(const SceneSnapshot& snapshot)
+{
+    m_undoStack.push_back(snapshot);
+
+    if (m_undoStack.size() > kMaxHistory)
+    {
+        m_undoStack.erase(m_undoStack.begin());
+    }
+
+    // 产生新分支后，旧的重做记录作废
+    m_redoStack.clear();
+}
+
+void DrawBoard::PushUndoState()
+{
+    PushUndoSnapshot(CaptureScene());
+}
+
+void DrawBoard::RecordUndoState()
+{
+    PushUndoState();
+}
+
+bool DrawBoard::Undo()
+{
+    if (m_undoStack.empty())
+    {
+        return false;
+    }
+
+    m_redoStack.push_back(CaptureScene());
+
+    if (m_redoStack.size() > kMaxHistory)
+    {
+        m_redoStack.erase(m_redoStack.begin());
+    }
+
+    SceneSnapshot snapshot = std::move(m_undoStack.back());
+    m_undoStack.pop_back();
+
+    RestoreScene(snapshot);
+    MarkModified();
+    return true;
+}
+
+bool DrawBoard::Redo()
+{
+    if (m_redoStack.empty())
+    {
+        return false;
+    }
+
+    m_undoStack.push_back(CaptureScene());
+
+    if (m_undoStack.size() > kMaxHistory)
+    {
+        m_undoStack.erase(m_undoStack.begin());
+    }
+
+    SceneSnapshot snapshot = std::move(m_redoStack.back());
+    m_redoStack.pop_back();
+
+    RestoreScene(snapshot);
+    MarkModified();
+    return true;
+}
+
+void DrawBoard::ClearHistory()
+{
+    m_undoStack.clear();
+    m_redoStack.clear();
+    m_dragSnapshotValid = false;
+}
+
+Gate* DrawBoard::AddGate(GateType type, const wxPoint& center,
+                         const CustomGateDefinition* definition)
+{
+    PushUndoState();
+
+    Gate* gate = CreateGateOfType(type, center, definition);
+
+    if (gate == nullptr)
+    {
+        return nullptr;
+    }
+
+    gate->id = m_nextGateId++;
+    Gates.push_back(gate);
+    MarkModified();
+
+    return gate;
 }
 
 // 依据端口连线递归求值。悬空输入和反馈环路均标记为无效。
@@ -814,6 +1056,14 @@ void DrawBoard::CancelCurrentAction()
         ReleaseMouse();
     }
 
+    // 拖动到一半按 Esc：位置已经变了，仍然补一条撤销记录
+    if (m_dragSnapshotValid && m_selectedGate != nullptr &&
+        m_selectedGate->center != m_dragStartCenter)
+    {
+        PushUndoSnapshot(m_dragBefore);
+    }
+
+    m_dragSnapshotValid = false;
     m_draggingGate = false;
     m_wiring = false;
     m_wireDragging = false;
@@ -956,104 +1206,64 @@ void DrawBoard::OnMouseDown(wxMouseEvent& event)//实际点击时放置元件
     // -------------------------------------------------
     // 1. 放置逻辑门
     // -------------------------------------------------
-    Gate* newGate = nullptr;
-
     // 放置位置吸附到网格（按住 Alt 可临时关闭）
     const wxPoint placePos =
         event.AltDown() ? m_mousePos : SnapPoint(m_mousePos);
+
+    // 1. 自定义元件
     if (m_pendingCustomGate.has_value())
     {
-        CustomGate* customGate = new CustomGate(
-            placePos, m_pendingCustomGate.value());
-
-        customGate->id = m_nextGateId++;
-        Gates.push_back(customGate);
-
-        m_selectedGate = customGate;
-        m_selectedWire = -1;
-        m_selectedText = -1;
-        m_draggingGate = false;
+        Gate* customGate = AddGate(
+            CUSTOM_GATE, placePos, &m_pendingCustomGate.value());
 
         m_pendingCustomGate.reset();
 
+        m_selectedGate = customGate;
+        m_selectedText = -1;
+        m_draggingGate = false;
+
         SetCurrentTool(TOOL_SELECT);
-        MarkModified();
         Refresh(false);
         NotifyToolChanged(0);
         return;
     }
+
+    // 2. 输入开关 / 输出指示器
     if (isDrawingInputSwitch || isDrawingOutputIndicator)
     {
-        Gate* ioGate = isDrawingInputSwitch
-            ? static_cast<Gate*>(new InputSwitch(placePos))
-            : static_cast<Gate*>(new OutputIndicator(placePos));
-        ioGate->id = m_nextGateId++;
-        Gates.push_back(ioGate);
+        Gate* ioGate = AddGate(
+            isDrawingInputSwitch ? INPUT_SWITCH : OUTPUT_INDICATOR,
+            placePos);
+
         m_selectedGate = ioGate;
         m_selectedText = -1;
         m_draggingGate = false;
-        MarkModified();
+
         isDrawingInputSwitch = false;
         isDrawingOutputIndicator = false;
+
         SetCurrentTool(TOOL_SELECT);
         Refresh(false);
         NotifyToolChanged(0);
         return;
     }
 
-    if (isDrawingInputSwitch || isDrawingOutputIndicator)
-    {
-        Gate* ioGate = isDrawingInputSwitch
-            ? static_cast<Gate*>(new InputSwitch(placePos))
-            : static_cast<Gate*>(new OutputIndicator(placePos));
-        ioGate->id = m_nextGateId++;
-        Gates.push_back(ioGate);
-        m_selectedGate = ioGate;
-        m_selectedText = -1;
-        m_draggingGate = false;
-        MarkModified();
-        isDrawingInputSwitch = false;
-        isDrawingOutputIndicator = false;
-        SetCurrentTool(TOOL_SELECT);
-        Refresh(false);
-        NotifyToolChanged(0);
-        return;
-    }
+    // 3. 普通逻辑门
+    GateType gateType = AND;
+    bool placingGate = true;
 
-    if (isDrawingAndGate)
-    {
-        newGate = new ANDGate(placePos);
-    }
-    else if (isDrawingOrGate)
-    {
-        newGate = new ORGate(placePos);
-    }
-    else if (isDrawingNotGate)
-    {
-        newGate = new NOTGate(placePos);
-    }
-    else if (isDrawingNandGate)
-    {
-        newGate = new NANDGate(placePos);
-    }
-    else if (isDrawingXorGate)
-    {
-        newGate = new XORGate(placePos);
-    }
-    else if (isDrawingNorGate)
-    {
-        newGate = new NORGate(placePos);
-    }
-    else if (isDrawingXnorGate)
-    {
-        newGate = new XNORGate(placePos);
-    }
+    if (isDrawingAndGate)       { gateType = AND; }
+    else if (isDrawingOrGate)   { gateType = OR; }
+    else if (isDrawingNotGate)  { gateType = NOT; }
+    else if (isDrawingNandGate) { gateType = NAND_GATE; }
+    else if (isDrawingXorGate)  { gateType = XOR_GATE; }
+    else if (isDrawingNorGate)  { gateType = NOR_GATE; }
+    else if (isDrawingXnorGate) { gateType = XNOR_GATE; }
+    else                        { placingGate = false; }
 
-    if (newGate != nullptr)
+    if (placingGate)
     {
-        newGate->id = m_nextGateId++;
-        Gates.push_back(newGate);
-        MarkModified();
+        Gate* newGate = AddGate(gateType, placePos);
 
         m_selectedGate = newGate;
         m_draggingGate = false;
@@ -1087,6 +1297,8 @@ void DrawBoard::OnMouseDown(wxMouseEvent& event)//实际点击时放置元件
             BoardText item;
             item.pos = placePos;
             item.text = value;
+
+            PushUndoState();
 
             m_texts.push_back(item);
             MarkModified();
@@ -1149,6 +1361,10 @@ void DrawBoard::OnMouseDown(wxMouseEvent& event)//实际点击时放置元件
             m_draggingGate = true;
             m_dragStartCenter = m_selectedGate->center;
 
+            // 先记下拖动前的场景；真的移动了才入撤销栈
+            m_dragBefore = CaptureScene();
+            m_dragSnapshotValid = true;
+
             m_dragOffset =
                 m_mousePos - m_selectedGate->center;
 
@@ -1191,9 +1407,24 @@ void DrawBoard::OnMouseUp(wxMouseEvent& event)
     {
         m_draggingGate = false;
 
-        if (m_selectedGate != nullptr &&
+        const bool toggledInput =
+            m_selectedGate != nullptr &&
             m_selectedGate->center == m_dragStartCenter &&
-            m_selectedGate->type == INPUT_SWITCH)
+            m_selectedGate->type == INPUT_SWITCH;
+
+        const bool moved =
+            m_selectedGate != nullptr &&
+            m_selectedGate->center != m_dragStartCenter;
+
+        // 只有真的改变了东西，才把拖动前的快照入栈
+        if ((toggledInput || moved) && m_dragSnapshotValid)
+        {
+            PushUndoSnapshot(m_dragBefore);
+        }
+
+        m_dragSnapshotValid = false;
+
+        if (toggledInput)
         {
             m_selectedGate->logicValue = !m_selectedGate->logicValue;
             wxString error;
@@ -1208,8 +1439,7 @@ void DrawBoard::OnMouseUp(wxMouseEvent& event)
             }
         }
 
-        if (m_selectedGate != nullptr &&
-            m_selectedGate->center != m_dragStartCenter)
+        if (moved)
         {
             MarkModified();
         }
@@ -1334,6 +1564,8 @@ void DrawBoard::DeleteSelectedText()
         return;
     }
 
+    PushUndoState();
+
     m_texts.erase(m_texts.begin() + m_selectedText);
     m_selectedText = -1;
     MarkModified();
@@ -1353,6 +1585,8 @@ void DrawBoard::EditText(int index)
 
     if (PromptForText(value, m_texts[index].text))
     {
+        PushUndoState();
+
         m_texts[index].text = value;
         MarkModified();
         Refresh(false);
@@ -1505,6 +1739,8 @@ void DrawBoard::OnRightClick(wxMouseEvent& event)
         if (m_selectedWire >= 0 &&
             m_selectedWire < static_cast<int>(m_wires.size()))
         {
+            PushUndoState();
+
             m_wires.erase(m_wires.begin() + m_selectedWire);
             MarkModified();
             wxString simulationError;
@@ -1546,6 +1782,8 @@ void DrawBoard::DeleteSelectedGate()
     if (it != Gates.end())
     {
         int deletedId = (*it)->id;
+
+        PushUndoState();
 
         // 删除与元件相连的连线
         DeleteWiresForGate(deletedId);
@@ -1774,6 +2012,8 @@ void DrawBoard::CompleteWire(const wxPoint& pos)
     wire.endPortIndex = inputIndex;
     wire.start = m_wireStartPos;
     wire.end = endPoint;
+
+    PushUndoState();
 
     m_wires.push_back(wire);
     MarkModified();

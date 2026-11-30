@@ -1,4 +1,4 @@
-﻿#include "SelfTest.h"
+#include "SelfTest.h"
 
 #include <wx/filename.h>
 #include <wx/frame.h>
@@ -756,7 +756,71 @@ int RunSelfTest(const wxString& logPath)
     }
 
     // --------------------------------------------------------
-    // 5. 写出报告
+    // 5. 撤销 / 重做
+    // --------------------------------------------------------
+    {
+        wxFrame* frame = new wxFrame(
+            nullptr, wxID_ANY, wxT("DrawGate UndoSelfTest"));
+
+        DrawBoard* board = new DrawBoard(frame);
+
+        board->SetScene(
+            std::vector<Gate*>(),
+            std::vector<Wire>(),
+            std::vector<DrawBoard::BoardText>(),
+            1, 20, true, true);
+
+        report.Check(
+            !board->CanUndo() && !board->CanRedo(),
+            "undo: fresh board has no history");
+
+        board->AddGate(AND, wxPoint(100, 100));
+        board->AddGate(NOT, wxPoint(220, 100));
+
+        report.Check(
+            board->GetGates().size() == 2,
+            "undo: two gates added");
+        report.Check(board->CanUndo(), "undo: history recorded");
+
+        report.Check(board->Undo(), "undo: returns true");
+        report.Check(
+            board->GetGates().size() == 1,
+            "undo: removes last gate");
+
+        report.Check(board->Undo(), "undo: second step");
+        report.Check(
+            board->GetGates().empty(),
+            "undo: back to empty scene");
+        report.Check(!board->CanUndo(), "undo: stack empty");
+
+        report.Check(board->Redo(), "redo: returns true");
+        report.Check(
+            board->GetGates().size() == 1,
+            "redo: restores one gate");
+        report.Check(
+            board->GetGates()[0]->type == AND &&
+            board->GetGates()[0]->center == wxPoint(100, 100),
+            "redo: restores type and position");
+
+        report.Check(board->Redo(), "redo: second step");
+        report.Check(
+            board->GetGates().size() == 2,
+            "redo: restores two gates");
+        report.Check(!board->CanRedo(), "redo: stack empty");
+
+        // 撤销后做新操作，重做栈应被清空
+        board->Undo();
+        board->AddGate(OR, wxPoint(340, 100));
+
+        report.Check(
+            !board->CanRedo(),
+            "undo: new edit clears redo stack");
+
+        delete frame;
+    }
+
+    // --------------------------------------------------------
+    // 6. 写出报告
     // --------------------------------------------------------
     std::string output;
 

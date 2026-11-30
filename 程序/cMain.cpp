@@ -1,4 +1,4 @@
-﻿#include "cMain.h"
+#include "cMain.h"
 
 #include <wx/grid.h>
 #include <wx/filename.h>
@@ -579,12 +579,14 @@ cMain::cMain()
         [this](wxCommandEvent&)
         {
             SetDirty(true);
+            UpdateUndoRedoUi();
         });
 
     Bind(wxEVT_CLOSE_WINDOW, &cMain::OnClose, this);
 
     UpdateTitle();
     SyncViewState();
+    UpdateUndoRedoUi();
 }
 
 cMain::~cMain()
@@ -830,7 +832,7 @@ void cMain::CreateAppToolBar()
     // 尚无实现的命令：点一下只在状态栏提示
     const int placeholders[] = {
         ID_FILE_EXPORT_SVG, ID_FILE_EXPORT_TRUTH,
-        ID_EDIT_UNDO, ID_EDIT_REDO, ID_EDIT_CUT, ID_EDIT_COPY,
+        ID_EDIT_CUT, ID_EDIT_COPY,
         ID_EDIT_PASTE, ID_EDIT_SELECTALL,
         ID_VIEW_ZOOMIN, ID_VIEW_ZOOMOUT, ID_VIEW_FIT, ID_VIEW_ACTUAL,
         ID_PLACE_PIN_IN, ID_PLACE_PIN_OUT,
@@ -851,6 +853,8 @@ void cMain::CreateAppToolBar()
     // 已有实现的命令
     BindCommand(ID_FILE_EXIT, &cMain::OnExit);
     BindCommand(ID_EDIT_DELETE, &cMain::OnDelete);
+    BindCommand(ID_EDIT_UNDO, &cMain::OnUndo);
+    BindCommand(ID_EDIT_REDO, &cMain::OnRedo);
     BindCommand(ID_PLACE_WIRE, &cMain::OnPlaceWire);
     BindCommand(ID_TOOL_SELECT, &cMain::OnSelectTool);
     BindCommand(ID_HELP_ABOUT, &cMain::OnAbout);
@@ -868,6 +872,21 @@ void cMain::CreateAppToolBar()
     BindCommand(ID_FILE_EXPORT_BLIF, &cMain::OnExportBlif);
     BindCommand(ID_FILE_EXPORT_KICAD, &cMain::OnExportKicad);
     BindCommand(ID_TOOLS_LIBRARY, &cMain::OnManageLibrary);
+
+    // 撤销 / 重做是否可用，随菜单打开实时刷新
+    Bind(wxEVT_UPDATE_UI,
+        [this](wxUpdateUIEvent& event)
+        {
+            event.Enable(drawborad != nullptr && drawborad->CanUndo());
+        },
+        ID_EDIT_UNDO);
+
+    Bind(wxEVT_UPDATE_UI,
+        [this](wxUpdateUIEvent& event)
+        {
+            event.Enable(drawborad != nullptr && drawborad->CanRedo());
+        },
+        ID_EDIT_REDO);
 
     // S 级功能
     BindCommand(ID_FILE_NEW, &cMain::OnNewDocument);
@@ -1075,6 +1094,7 @@ void cMain::OnNewDocument(wxCommandEvent&)
     }
 
     drawborad->ClearAll();
+    UpdateUndoRedoUi();
 
     m_currentPath.clear();
     SetDirty(false);
@@ -1204,6 +1224,9 @@ void cMain::OnShowManual(wxCommandEvent&)
         wxT("三、编辑\n")
         wxT("  · 单击选中元件，出现蓝色虚线选择框，拖动可移动。\n")
         wxT("  · Del 删除选中元件，与它相连的线一并删除。\n")
+        wxT("  · Ctrl+Z 撤销上一步，Ctrl+Y 重做（最多保留 50 步）。\n")
+        wxT("  · 可撤销：放置/移动/删除元件、连线、文字、改标号、切换输入开关。\n")
+        wxT("  · 不可撤销：网格显示与大小等视图设置、打开/新建文件。\n")
         wxT("  · Esc 取消当前操作（连线 / 放置）并回到选择工具。\n\n")
         wxT("四、视图\n")
         wxT("  · 视图 → 显示网格 (G)：开关网格背景。\n")
@@ -1265,8 +1288,8 @@ void cMain::OnShowShortcuts(wxCommandEvent&)
         { wxT("文件"), wxT("—"),            wxT("导出 PNG / Verilog / BLIF"), true },
         { wxT("文件"), wxT("Alt+F4"),       wxT("退出"),                  true  },
 
-        { wxT("编辑"), wxT("Ctrl+Z"),       wxT("撤销"),                  false },
-        { wxT("编辑"), wxT("Ctrl+Y"),       wxT("重做"),                  false },
+        { wxT("编辑"), wxT("Ctrl+Z"),       wxT("撤销"),                  true  },
+        { wxT("编辑"), wxT("Ctrl+Y"),       wxT("重做"),                  true  },
         { wxT("编辑"), wxT("Ctrl+X"),       wxT("剪切"),                  false },
         { wxT("编辑"), wxT("Ctrl+C"),       wxT("复制"),                  false },
         { wxT("编辑"), wxT("Ctrl+V"),       wxT("粘贴"),                  false },
@@ -1725,10 +1748,22 @@ void cMain::OnProperties(wxCommandEvent&)
         return;
     }
 
-    gate->label = labelCtrl->GetValue().Trim();
+    const wxString newLabel = labelCtrl->GetValue().Trim();
 
-    drawborad->Refresh(false);
-    SetStatusText(wxT("已更新元件属性"), 0);
+    if (newLabel != gate->label)
+    {
+        // 属性对话框直接改的是画布数据，先补一个撤销点
+        drawborad->RecordUndoState();
+        gate->label = newLabel;
+        drawborad->MarkModified();
+
+        drawborad->Refresh(false);
+        SetStatusText(wxT("已更新元件属性"), 0);
+    }
+    else
+    {
+        SetStatusText(wxT("属性未修改"), 0);
+    }
 }
 
 // ============================================================
@@ -1845,6 +1880,7 @@ bool cMain::LoadFromFile(const wxString& path)
     m_dirty = false;
     UpdateTitle();
     SyncViewState();
+    UpdateUndoRedoUi();
 
     SetToolText(wxT("选择"));
     UpdateToolUi(ID_TOOL_SELECT);
@@ -1982,6 +2018,70 @@ void cMain::OnClose(wxCloseEvent& evt)
     }
 
     evt.Skip();
+}
+
+// ============================================================
+// 编辑 -> 撤销 / 重做
+// ============================================================
+void cMain::OnUndo(wxCommandEvent&)
+{
+    if (drawborad == nullptr)
+    {
+        return;
+    }
+
+    if (!drawborad->Undo())
+    {
+        SetStatusText(wxT("没有可撤销的操作"), 0);
+        return;
+    }
+
+    UpdateUndoRedoUi();
+    SetStatusText(wxT("已撤销上一步（Ctrl+Y 可重做）"), 0);
+    drawborad->SetFocus();
+}
+
+void cMain::OnRedo(wxCommandEvent&)
+{
+    if (drawborad == nullptr)
+    {
+        return;
+    }
+
+    if (!drawborad->Redo())
+    {
+        SetStatusText(wxT("没有可重做的操作"), 0);
+        return;
+    }
+
+    UpdateUndoRedoUi();
+    SetStatusText(wxT("已重做（Ctrl+Z 可撤销）"), 0);
+    drawborad->SetFocus();
+}
+
+void cMain::UpdateUndoRedoUi()
+{
+    const bool canUndo = drawborad != nullptr && drawborad->CanUndo();
+    const bool canRedo = drawborad != nullptr && drawborad->CanRedo();
+
+    if (wxMenuBar* bar = GetMenuBar())
+    {
+        if (wxMenuItem* item = bar->FindItem(ID_EDIT_UNDO))
+        {
+            item->Enable(canUndo);
+        }
+
+        if (wxMenuItem* item = bar->FindItem(ID_EDIT_REDO))
+        {
+            item->Enable(canRedo);
+        }
+    }
+
+    if (wxToolBar* bar = GetToolBar())
+    {
+        bar->EnableTool(ID_EDIT_UNDO, canUndo);
+        bar->EnableTool(ID_EDIT_REDO, canRedo);
+    }
 }
 
 // ============================================================

@@ -1,4 +1,4 @@
-﻿#pragma once
+#pragma once
 
 #include <wx/wx.h>
 #include <wx/treectrl.h>
@@ -52,6 +52,11 @@ private:
     void OnPlaceText(wxCommandEvent& evt);
     void OnProperties(wxCommandEvent& evt);
     void OnAbout(wxCommandEvent& evt);
+
+    // -------- 编辑：撤销 / 重做 --------
+    void OnUndo(wxCommandEvent& evt);
+    void OnRedo(wxCommandEvent& evt);
+    void UpdateUndoRedoUi();
 
     // -------- 文件：打开 / 保存 / 导出 --------
     void OnOpenFile(wxCommandEvent& evt);
